@@ -5,17 +5,23 @@ AWS の新着情報（What's New）を毎朝自動で取得し、**まだ送っ�
 > **目的**：大量に出る AWS のアップデートを、毎朝1回、日本語の短い要約で受け取る。
 > 見逃さず、追いかけすぎない。
 
-Slack に届くメッセージの例：
+Slack に届くメッセージの例（2026年12月12日の実際の配信から抜粋）：
 
 ```
-AWS新着情報（3件）
+AWS新着情報（11件）
 
-• Amazon S3 が〇〇に対応
-  S3 で〇〇ができるようになりました。大量のデータを扱うチームは△△の手間を減らせます。
+• Amazon S3 Vectors now supports server access logging
+  Amazon S3 Vectorsがサーバーアクセスログ機能に対応し、ベクトルバケットへのリクエストを詳細に記録できるようになりました。
+  セキュリティ監査やアクセス分析、コスト配分が容易になり、既存のログ分析ワークフローをそのまま活用できるため、
+  S3 Vectorsを利用するユーザーの運用効率が向上します。
 
-• AWS Lambda の〇〇が東京リージョンで利用可能に
-  ...
+• （…要約付きで最大10件…）
+
+ほかの新着（1件、要約なし）
+• AWS CloudFormation now supports organization-wide private type sharing
 ```
+
+要約に失敗したときは、先頭に警告を付けて、タイトルと URL だけで届きます（縮退運転）。
 
 ---
 
@@ -30,8 +36,10 @@ flowchart LR
     L -->|Webhook URL取得| P["SSM Parameter Store<br/>SecureString"]
     L -->|日本語で要約| B["Amazon Bedrock<br/>Claude Haiku 4.5<br/>日本国内で推論"]
     L -->|1通にまとめて投稿| SL["Slack"]
-    L -.->|失敗| CW["CloudWatch Alarm"] --> SNS["SNS"] --> M["メール通知"]
+    L -.->|失敗・成功なし| CW["CloudWatch Alarm"] --> SNS["SNS"] --> M["メール通知"]
 ```
+
+Terraform の状態ファイル（tfstate）は S3 バケットに置いています（図には含めていません）。
 
 | 役割 | サービス |
 |---|---|
@@ -42,7 +50,7 @@ flowchart LR
 | 要約 | Amazon Bedrock（Claude Haiku 4.5、日本国内の推論プロファイル） |
 | 機密情報の保管 | AWS Systems Manager Parameter Store（SecureString） |
 | 監視・通知 | CloudWatch Logs / CloudWatch Alarm / Amazon SNS |
-| インフラ管理 | Terraform |
+| インフラ管理 | Terraform（tfstate は S3、ロックは S3 のロックファイル） |
 
 ## 処理の流れ
 
@@ -81,12 +89,23 @@ flowchart LR
 ### 5. 失敗に気づける作り
 - 以前のコードは、Slack への送信が失敗しても常に `200 Success` を返していました。今は失敗を例外として外に出し、**CloudWatch アラーム → SNS → メール**で通知します。
 - **縮退運転**：要約に失敗しても、タイトルと URL だけは届けます。その場合は Slack のメッセージ先頭に、要約に失敗したことを書き、普段見る場所で気づけるようにしています。1件目で失敗したら残りの要約は試みず、Bedrock が応答しないときも20秒で打ち切ります。
-- **成功が来ないことを検知する**：起動回数からエラー回数を引いた成功回数が26時間0回なら ALARM にします。失敗し続ける場合と、そもそも起動しない場合の両方を検知できます。
-
-#### 2026年10月の障害から変えたこと
-AWS 側でアカウントの確認が取れず、Bedrock の利用がアカウント単位で停止され、約1か月間 Slack に1件も届きませんでした。エラーのアラームは毎朝鳴っていましたが、1日1回の処理なので5分後にはデータがなくなって自動で OK に戻り、OK のメールを見て正常だと誤解していました。そこで、エラーのアラームの OK 通知をやめ、上の縮退運転と成功回数のアラームを追加しました。
-- 外部への通信（RSS取得・Slack送信）はすべて **10秒でタイムアウト**させ、固まった通信で Lambda が止まり続けないようにしています。
+- **成功が来ないことを検知する**：起動回数からエラー回数を引いた成功回数を1時間ごとに見て、26時間ずっと0回なら ALARM にします。失敗し続ける場合と、そもそも起動しない場合の両方を検知できます。成功するまで ALARM のままなので、このアラームの OK 通知は本当に復旧したという意味になります。
+- **外部への通信に制限時間を付ける**：RSS の取得と Slack への送信は10秒、Bedrock は接続5秒・応答20秒（リトライ2回）で打ち切り、固まった通信で Lambda が止まり続けないようにしています。
   （`feedparser.parse(URL)` はタイムアウトを指定できないので、取得は `requests` で行い、解析だけを feedparser に任せています）
+
+#### 2026年10月の障害と、そこから変えたこと
+
+| 日付 | 出来事 |
+|---|---|
+| 2026/10/10 | AWS 側でアカウントの確認が取れず、Bedrock の利用がアカウント単位で停止。以後、要約に失敗して Slack に1件も届かなくなる |
+| 2026/11/11 | 停止に気づく。ログのエラーから、IAM の権限ではなくアカウント単位の停止だと切り分け、サポートに審査を依頼 |
+| 2026/11/20 | v3 をデプロイ。縮退運転により、タイトルと URL だけの配信が復活 |
+| 2026/12/11 | 審査が完了し、Bedrock が復旧 |
+| 2026/12/12 | コードを変えずに、要約付きの配信に自動で戻ったことを確認 |
+
+**約1か月気づけなかった理由**：エラーのアラームは毎朝鳴っていましたが、1日1回の処理なので5分後にはデータがなくなり、自動で OK に戻っていました。OK のメールを見て正常だと誤解していました。
+
+**変えたこと**：エラーのアラームの OK 通知をやめ、上の縮退運転と、成功が来ないことを検知するアラームを追加しました。失敗を監視するだけでなく、成功が来ないことを監視するのが、この障害からの一番の学びです。
 
 ### 6. 最小権限の IAM
 「どの操作を」「どのリソースに対して」の両方を絞っています。
@@ -103,6 +122,7 @@ AWS 側でアカウントの確認が取れず、Bedrock の利用がアカウ�
 - 新しい Docker は、Lambda が読めない形式（マニフェストリスト）でイメージを作ることがあるため、`--provenance=false` を付けています。
 
 ### 8. Terraform での工夫
+- **tfstate を S3 に置いています**。PC が壊れても記録が失われず、バケットのバージョニングで過去の状態にも戻せます。`use_lockfile`（Terraform 1.10 以降）で、DynamoDB を使わずに S3 だけで同時実行をロックしています。バケット自体は、記録の置き場所を記録で管理することはできないため、Terraform の外で作っています。
 - Lambda のイメージを `latest` タグではなく**ダイジェスト**（中身から計算される一意なID）で指定しています。タグ指定だと新しいイメージを push しても Terraform が変更に気づかないためです。
 - `default_tags` で全リソースに `Project` タグを付け、請求画面でこのシステムの費用だけを絞り込めるようにしています。
 - **運用コストを増やさない設定**：ログの保存期間は30日（Lambda に任せると無期限）、ECR のイメージは最新5件だけ残す、push 時に脆弱性スキャン。
@@ -117,9 +137,16 @@ AWS 側でアカウントの確認が取れず、Bedrock の利用がアカウ�
 
 ## デプロイ手順
 
-前提：AWS CLI、Terraform、Docker、Bedrock で Claude Haiku 4.5 が使える AWS アカウント
+前提：AWS CLI、Terraform 1.10 以降、Docker、Bedrock で Claude Haiku 4.5 が使える AWS アカウント
 
 ```bash
+# 0. tfstate 用の S3 バケットを作る（初回のみ。Terraform の外で作る）
+#    バケット名を変えた場合は terraform/versions.tf の backend "s3" も合わせて書き換える
+aws s3api create-bucket --bucket tfstate-<アカウントID>-aws-news-summarizer \
+  --region ap-northeast-1 --create-bucket-configuration LocationConstraint=ap-northeast-1
+aws s3api put-bucket-versioning --bucket tfstate-<アカウントID>-aws-news-summarizer \
+  --versioning-configuration Status=Enabled
+
 cd terraform
 cp terraform.tfvars.example terraform.tfvars   # alert_email を自分のアドレスに書き換える
 terraform init
@@ -171,11 +198,17 @@ aws lambda invoke --function-name aws-news-summarizer response.json
 
 ## 今後の改善
 
-- **tfstate を S3 に置く**：今はローカル管理です。S3 バックエンドに移すと、PC が壊れても状態を失わず、複数人でも安全に扱えます。
-- **GitHub Actions でデプロイを自動化**：OIDC 連携を使い、長期のアクセスキーを GitHub に置かずにデプロイできるようにしたいです。
+- **アラートを Slack にも流す**：10月の障害では、メールの通知を見落としました。SNS から Slack に流し、普段見る場所で気づけるようにしたいです。
+- **処理の効率化**：DynamoDB の照合を BatchGetItem でまとめ、要約を並列にして、同じ時間でより多くの記事を要約できるようにしたいです。
 - **テストの追加**：AWS と Slack をモックした単体テストを CI で回す。
+- **GitHub Actions でデプロイを自動化**：OIDC 連携を使い、長期のアクセスキーを GitHub に置かずにデプロイできるようにしたいです。
+
+## 開発について
+
+開発では生成 AI（Claude）を活用しました。何を作るか、どの案を採用するかの判断、AWS へのデプロイと動作の検証、障害の切り分けは自分で行っています。
 
 ## 変更履歴
 
+- **v3**：縮退運転（要約に失敗してもタイトルと URL を送る）、成功が来ないことを検知するアラーム、Bedrock 呼び出しの制限時間、要約しない記事の一覧送信（最大50件）、tfstate の S3 移行
 - **v2**：新着判定（DynamoDB）、Bedrock による日本語要約、エラー処理と監視、Webhook URL の SSM 移行、Terraform によるインフラのコード化
 - **v1**：RSS の最新3件のタイトルと URL を Slack に通知（Lambda コンテナイメージ、EventBridge）

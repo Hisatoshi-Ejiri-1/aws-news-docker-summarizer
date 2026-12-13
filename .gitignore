@@ -212,3 +212,7 @@ __marimo__/
 *.tfstate.*
 terraform.tfvars
 crash.log
+
+# aws lambda invoke の出力
+out.json
+response.json
