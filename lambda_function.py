@@ -10,6 +10,8 @@ AWSの新着情報（What's New）を1日1回取得し、
     4. Slack に1通にまとめて送信する
     5. 送信に成功した記事だけを DynamoDB に「送信済み」として記録する
 
+新着が0件の日も、その旨を1行だけ Slack に送る（毎朝必ず何かが届く。届かなければ異常）。
+
 縮退運転（v3で追加）:
     要約（Bedrock）に失敗しても、処理全体は止めない。
     要約できなかった記事はタイトルと URL だけを送り、
@@ -45,6 +47,7 @@ MODEL_ID = os.environ.get("MODEL_ID", "jp.anthropic.claude-haiku-4-5-20251001-v1
 MAX_ITEMS = int(os.environ.get("MAX_ITEMS", "10"))  # 1回に要約する最大件数
 MAX_LIST_ITEMS = 50  # 要約しない記事を、タイトルと URL だけで一覧にする最大件数
 TTL_DAYS = 90  # 送信済み記録を自動で消すまでの日数
+NO_NEWS_MESSAGE = "*AWS新着情報（0件）*\n本日の新着はありません。"
 
 HTTP_TIMEOUT = 10  # 秒。外部への通信が固まって Lambda が止まり続けるのを防ぐ
 
@@ -197,6 +200,11 @@ def lambda_handler(event, context):
     logger.info("取得 %d 件 / 未送信 %d 件", len(entries), len(unsent))
 
     if not unsent:
+        # 新着がない日も1行だけ送る。
+        # 何も送らないと、新着がなかったのか、壊れて届かなかったのかを Slack だけでは区別できないため
+        # （2026年12月26日、クリスマスで新着0件の日に、届かないことを障害と見分けられなかった）
+        send_slack(NO_NEWS_MESSAGE)
+        logger.info("新着がないため、その旨だけを送信しました")
         return {"sent": 0}
 
     targets = unsent[:MAX_ITEMS]
